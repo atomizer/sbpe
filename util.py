@@ -1,7 +1,7 @@
 import logging
 import math
-
-from PIL import Image
+import os
+import platform
 
 from _remote import ffi, lib
 
@@ -97,7 +97,8 @@ class PlainText(object):
             return
         if self._dirty:
             self.updateTexture()
-            self._dirty = False
+            # Retry next frame if the GL text atlas is not ready yet.
+            self._dirty = self._texture <= 0
         if self._texture <= 0:
             return
 
@@ -105,6 +106,7 @@ class PlainText(object):
         h = self.h
 
         if not self.screenCoords:
+            # Canvas/world pixels → window pixels (zoom-safe).
             x /= refs.scaleX
             y /= refs.scaleY
 
@@ -189,6 +191,12 @@ class NumberDict(PlainText):
 
         _nw = ffi.new('int *')
         _nh = ffi.new('int *')
+        try:
+            num = int(num)
+        except (TypeError, ValueError):
+            return
+        if num < -99999 or num > 99999:
+            return
         refs.XDL_SizeFromNumberDict(self._texture, num, _nw, _nh)
         nw = _nw[0]
         nh = _nh[0]
@@ -224,6 +232,8 @@ def loadGLFunctions():
 
 
 def loadMipmaps(pname, sheet):
+    from PIL import Image
+
     if GLFUNCTIONS[0] not in refs:
         loadGLFunctions()
 
@@ -232,11 +242,17 @@ def loadMipmaps(pname, sheet):
         return
 
     for level in range(1, maxlevel + 1):
-        fname = 'data/texture/{}.m{}.{}.png'.format(pname, level, sheet)
-        try:
-            img = Image.open(fname)
-        except IOError:
-            logging.error('could not load: "{}"'.format(fname))
+        rel = 'data/texture/{}.m{}.{}.png'.format(pname, level, sheet)
+        candidates = [rel, os.path.join(os.getcwd(), rel)]
+        img = None
+        for fname in candidates:
+            try:
+                img = Image.open(fname)
+                break
+            except IOError:
+                continue
+        if img is None:
+            logging.error('could not load: "{}"'.format(rel))
             return
         pixels = ffi.from_buffer(img.tobytes())
         refs.glTexImage2D(
@@ -256,6 +272,30 @@ def updateState():
     if GLFUNCTIONS[0] not in refs:
         loadGLFunctions()
 
+    # window size and scale from SDL — safe on every platform
+    if refs.window_[0] != ffi.NULL:
+        ww_ = ffi.new('int *')
+        wh_ = ffi.new('int *')
+        lib.SDL_GetWindowSize(refs.window_[0], ww_, wh_)
+        ww = ww_[0]
+        wh = wh_[0]
+        if ww > 0 and wh > 0:
+            refs.windowW = ww
+            refs.windowH = wh
+        elif refs.canvasW_[0] > 0 and refs.canvasH_[0] > 0:
+            refs.windowW = refs.canvasW_[0]
+            refs.windowH = refs.canvasH_[0]
+        if refs.windowW > 0 and refs.windowH > 0:
+            refs.scaleX = refs.canvasW_[0] / refs.windowW
+            refs.scaleY = refs.canvasH_[0] / refs.windowH
+        if not getattr(updateState, '_loggedWin', False) and refs.windowW:
+            logging.info(
+                'window %dx%d canvas %dx%d scale %.3f,%.3f',
+                refs.windowW, refs.windowH,
+                refs.canvasW_[0], refs.canvasH_[0],
+                refs.scaleX, refs.scaleY)
+            updateState._loggedWin = True
+
     if refs.stage[0] == ffi.NULL:
         return
 
@@ -270,6 +310,14 @@ def updateState():
         tops.append(t)
     refs.tops = tops
     refs.topTypes = types
+    if types and types != getattr(updateState, '_lastTypes', None):
+        logging.info('stage tops: %s', types)
+        updateState._lastTypes = list(types)
+
+    if not types:
+        refs.MainMenu = refs.GameClient = refs.WorldClient = refs.ClientWorld =\
+            refs.WorldView = refs.HUD = refs.player = refs.serverSubWorld = ffi.NULL
+        return
 
     # main menu
     if types[0] == 'MainMenu':
@@ -277,67 +325,363 @@ def updateState():
     else:
         refs.MainMenu = ffi.NULL
 
-    # game client
+    # GameClient.worldClient is 0x80 / WorldClient.clientWorld 0x78 on Mac.
+    # Probe the page before vtable reads so a stale pointer cannot SIGSEGV.
     refs.GameClient = refs.WorldClient = refs.ClientWorld =\
-        refs.WorldView = ffi.NULL
+        refs.WorldView = refs.HUD = refs.player = refs.serverSubWorld = ffi.NULL
 
     if types[0] == 'GameClient':
         refs.GameClient = tops[0]
-        refs.WorldClient = refs.GameClient.worldClient
-        if refs.WorldClient != ffi.NULL:
-            refs.WorldView = refs.WorldClient.worldView
-            refs.ClientWorld = refs.WorldClient.clientWorld
-            if refs.ClientWorld == ffi.NULL or refs.WorldView == ffi.NULL:
-                refs.ClientWorld = refs.WorldView = ffi.NULL
-
-    # window size and scale
-    ww_ = ffi.new('int *')
-    wh_ = ffi.new('int *')
-    lib.SDL_GetWindowSize(refs.window_[0], ww_, wh_)
-    ww = ww_[0] or 1  # avoid potential division by zero
-    wh = wh_[0] or 1
-    refs.windowW = ww
-    refs.windowH = wh
-    refs.scaleX = refs.canvasW_[0] / ww
-    refs.scaleY = refs.canvasH_[0] / wh
+        # UI-find WorldClient only. Do not getClassName nested pointers —
+        # that SIGSEGVd in hook_Clear once WC appeared.
+        wc = _ui_find(refs.GameClient, 'WorldClient')
+        if wc != ffi.NULL:
+            refs.WorldClient = wc
+            cw = wc.clientWorld
+            wv = wc.worldView
+            hud = wc.hud
+            # ClientWorld is malloc(0x520); require the whole object, not just
+            # the first pointer, before reading player / serverSubWorld.
+            if _ptr_mapped(cw, 0x520):
+                refs.ClientWorld = ffi.cast('struct ClientWorld *', cw)
+                plr = player_ptr(refs.ClientWorld)
+                refs.player = plr if player_looks_alive(plr) else ffi.NULL
+                ssw = refs.ClientWorld.serverSubWorld
+                refs.serverSubWorld = ssw if _ptr_mapped(ssw, 8) else ffi.NULL
+                if platform.system() == 'Darwin':
+                    mac_ssw = _mac_load_ptr(
+                        cw, _MAC_CW_SERVER, 'struct ForeignSubWorld *')
+                    if mac_ssw != ffi.NULL:
+                        refs.serverSubWorld = mac_ssw
+            if _ptr_mapped(wv, 64):
+                refs.WorldView = ffi.cast('struct WorldView *', wv)
+            if _ptr_mapped(hud, 64):
+                refs.HUD = ffi.cast('struct HUD *', hud)
+        _log_world_bind()
 
     # add more useful things here
+
+
+def _stdstring_raw(stdstring):
+    if stdstring == ffi.NULL:
+        return ffi.NULL
+    if ffi.typeof(stdstring).kind == 'pointer':
+        return stdstring
+    return ffi.addressof(stdstring)
 
 
 def getstr(stdstring):
     if stdstring == ffi.NULL:
         return '(NULL)'
+    if platform.system() == 'Darwin':
+        # libc++ std::string (Apple / darwin13 layout): 24-byte SSO.
+        # long: byte0 LSB=1, size at +8, data ptr at +16
+        # short: byte0 = size<<1, chars at +1
+        raw = _stdstring_raw(stdstring)
+        if not _ptr_ok(raw):
+            return '(NULL)'
+        base = ffi.cast('unsigned char *', raw)
+        first = int(base[0])
+        if first & 1:
+            n = int(ffi.cast('uint64_t *', raw)[1])
+            ptr = ffi.cast('char **', raw)[2]
+            if not _ptr_ok(ptr) or n > 10000:
+                return '(NULL)'
+        else:
+            n = first >> 1
+            if n > 22:
+                return '(NULL)'
+            ptr = ffi.cast('char *', raw) + 1
+        if ptr == ffi.NULL or n > 10000:
+            return '(NULL)'
+        if n <= 0:
+            return ''
+        return bytes(ffi.buffer(ptr, n)).decode('utf-8', errors='replace')
+    if not hasattr(stdstring, 's') or stdstring.s == ffi.NULL:
+        return '(NULL)'
+    if not _ptr_ok(stdstring.s):
+        return '(NULL)'
     return ffi.string(stdstring.s, 1000).decode('utf-8', errors='replace')
 
 
+def clear_stdstring(stdstring):
+    '''Zero a std::string length in place (hide_shells / hide_factions).'''
+    if stdstring == ffi.NULL:
+        return
+    if platform.system() == 'Darwin':
+        raw = _stdstring_raw(stdstring)
+        if not _ptr_ok(raw):
+            return
+        base = ffi.cast('unsigned char *', raw)
+        if int(base[0]) & 1:
+            ffi.cast('uint64_t *', raw)[1] = 0
+        else:
+            base[0] = 0
+        return
+    if not hasattr(stdstring, 's') or stdstring.s == ffi.NULL:
+        return
+    if not _ptr_ok(stdstring.s):
+        return
+    ffi.cast('int *', stdstring.s)[-3] = 0
+
+
+def client_time_reserve(cw):
+    '''ClientWorld net-lag buffer. Mac stores the 1000-clamped value at inputBuffer.'''
+    if cw == ffi.NULL:
+        return 0
+    if platform.system() == 'Darwin':
+        return cw.inputBuffer
+    return cw.timeReserve
+
+
+# Mac Steam mvmmoclient field offsets (from WorldView::updateOffsets /
+# ClientWorld::getObjs / handleCreatePlayer). generated.h is short by 16
+# bytes in WorldView, so wv.offset is not at 0xbc there.
+_MAC_WV_OFFSET = 0xbc
+_MAC_CW_SERVER = 0x498
+_MAC_CW_MYSUB = 0x4e0
+_MAC_CW_PLAYER = 0x4f0
+
+
+def view_offset(wv):
+    '''Camera top-left in world pixels.'''
+    if wv == ffi.NULL:
+        return 0, 0
+    if platform.system() == 'Darwin':
+        xy = ffi.cast('int32_t *', int(ffi.cast('uintptr_t', wv)) + _MAC_WV_OFFSET)
+        return int(xy[0]), int(xy[1])
+    return int(wv.offset.x), int(wv.offset.y)
+
+
+def is_player_class(cname):
+    if cname in refs.CASTABLE.get('PlayerCharacter', ()):
+        return True
+    if cname in refs.CASTABLE.get('Player', ()):
+        return True
+    return False
+
+
+def player_ptr(cw):
+    '''ClientWorld.player, using the Mac field offset when layouts diverge.'''
+    if cw == ffi.NULL:
+        return ffi.NULL
+    if platform.system() == 'Darwin':
+        plr = _mac_load_ptr(cw, _MAC_CW_PLAYER, 'struct PlayerCharacter *')
+        if plr != ffi.NULL:
+            return plr
+    plr = cw.player
+    if plr == ffi.NULL or not _ptr_mapped(plr, 0x100):
+        return ffi.NULL
+    return ffi.cast('struct PlayerCharacter *', plr)
+
+
+def player_looks_alive(plr):
+    '''Reject stale/garbage player pointers (zone-join UAF).'''
+    if plr == ffi.NULL or not _ptr_mapped(plr, 0x100):
+        return False
+    try:
+        p = ffi.cast('struct WorldObject *', plr).props
+        if p.wmp <= 0 or p.hmp <= 0:
+            return False
+        if p.wmp > 1024 * 256 or p.hmp > 1024 * 256:
+            return False
+        if p.maxhitpoints <= 0 or p.maxhitpoints > 10000:
+            return False
+        if p.hitpoints < 0 or p.hitpoints > p.maxhitpoints + 100:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def collect_objects(cw):
+    if cw == ffi.NULL:
+        return []
+    sw = cw.serverSubWorld
+    my = cw.mySubWorld
+    if platform.system() == 'Darwin':
+        mac_sw = _mac_load_ptr(cw, _MAC_CW_SERVER, 'struct ForeignSubWorld *')
+        if mac_sw != ffi.NULL:
+            sw = mac_sw
+        mac_my = _mac_load_ptr(cw, _MAC_CW_MYSUB, 'struct ClientSubWorld *')
+        if mac_my != ffi.NULL:
+            my = mac_my
+    out = worldobjects(sw)
+    if my != ffi.NULL:
+        out += worldobjects(ffi.addressof(my.asNativeSubWorld))
+    out += vec2list(cw.allies, 'struct WorldObject *')
+    return out
+
+
+def find_player(cw, objects=None):
+    if cw == ffi.NULL:
+        return ffi.NULL
+    plr = player_ptr(cw)
+    if player_looks_alive(plr):
+        return plr
+    return ffi.NULL
+
+
+def _mac_load_ptr(obj, off, typename):
+    if obj == ffi.NULL:
+        return ffi.NULL
+    p = ffi.cast('void **', int(ffi.cast('uintptr_t', obj)) + off)[0]
+    if not _ptr_mapped(p, 8):
+        return ffi.NULL
+    return ffi.cast(typename, p)
+
+
 def veclen(vector, itemtype='void*'):
-    if vector.start == ffi.NULL or vector.finish == ffi.NULL:
+    if not _ptr_ok(vector.start) or not _ptr_ok(vector.finish):
+        return 0
+    if vector.finish < vector.start:
         return 0
     return (vector.finish - vector.start) // ffi.sizeof(itemtype)
 
 
 def vec2list(vector, itemtype='void*'):
     '''std::vector -> list'''
-    if vector.start == ffi.NULL or vector.finish == ffi.NULL or\
-            vector.endOfStorage <= vector.start:
+    if not _ptr_ok(vector.start) or not _ptr_ok(vector.finish):
+        return []
+    if vector.endOfStorage < vector.finish or vector.finish < vector.start:
         return []
     n = (vector.finish - vector.start) // ffi.sizeof(itemtype)
+    if n <= 0:
+        return []
+    if n > 256:
+        n = 256
+    nbytes = n * ffi.sizeof(itemtype)
+    if nbytes <= 0 or not _ptr_mapped(vector.start, nbytes):
+        return []
     return ffi.unpack(ffi.cast(itemtype + '*', vector.start), n)
 
 
 def sVecMap2list(svecmap, itemtype='void*'):
     '''struct SortedVecMap -> list'''
     lst = vec2list(svecmap.vec, 'struct SortedVecElement')
-    for i in range(len(lst)):
-        lst[i] = ffi.cast(itemtype, lst[i].obj)
-    return lst
+    out = []
+    for el in lst:
+        if not _ptr_ok(el.obj):
+            continue
+        out.append(ffi.cast(itemtype, el.obj))
+    return out
 
 
 def worldobjects(subworld):
     '''get objects from a member of subclass of SubWorldImpl as a list'''
     if subworld == ffi.NULL:
         return []
+    if ffi.typeof(subworld).kind != 'pointer':
+        subworld = ffi.addressof(subworld)
+    if not _ptr_ok(subworld):
+        return []
     return sVecMap2list(subworld.asSubWorldImpl.objs, 'struct WorldObject *')
+
+
+def _ptr_ok(ptr):
+    if ptr == ffi.NULL:
+        return False
+    if ffi.typeof(ptr).kind != 'pointer':
+        return True
+    addr = int(ffi.cast('uintptr_t', ptr))
+    sysname = platform.system()
+    if sysname == 'Darwin':
+        return addr % 8 == 0 and 0x100000000 <= addr <= 0x7fffffffffff
+    if sysname == 'Linux':
+        return addr % 8 == 0 and 0x400000 <= addr <= 0x7fffffffffff
+    return addr >= 0x10000
+
+
+_libc = None
+_PAGESIZE = 4096
+
+
+def _ptr_mapped(ptr, nbytes=8):
+    '''True if [ptr, ptr+nbytes) is in a mapped page. Avoids SIGSEGV on Mac.'''
+    if not _ptr_ok(ptr):
+        return False
+    sysname = platform.system()
+    if sysname not in ('Darwin', 'Linux'):
+        return True
+    global _libc
+    if _libc is None:
+        import ctypes
+        import ctypes.util
+        name = ctypes.util.find_library('c')
+        _libc = ctypes.CDLL(name, use_errno=True)
+        _libc.mincore.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        _libc.mincore.restype = ctypes.c_int
+    import ctypes
+    addr = int(ffi.cast('uintptr_t', ptr))
+    end = addr + int(nbytes)
+    vec = ctypes.create_string_buffer(1)
+    page = addr & ~(_PAGESIZE - 1)
+    while page < end:
+        if _libc.mincore(page, _PAGESIZE, vec) != 0:
+            return False
+        page += _PAGESIZE
+    return True
+
+
+def _game_image_range():
+    rng = getattr(_game_image_range, '_rng', None)
+    if rng is not None:
+        return rng
+    slide = int(lib.sbpe_image_slide())
+    base = 0x100000000 + slide
+    rng = (base, base + 0x800000)
+    _game_image_range._rng = rng
+    return rng
+
+
+def _in_game_image(ptr):
+    if not _ptr_ok(ptr):
+        return False
+    if platform.system() != 'Darwin':
+        return True
+    addr = int(ffi.cast('uintptr_t', ptr))
+    lo, hi = _game_image_range()
+    return lo <= addr < hi
+
+
+def _is_container(cname):
+    return cname in refs.CASTABLE.get('UIElementContainer', ())
+
+
+def _ui_find(obj, classname, depth=4):
+    '''Find a named UI object under obj. Used when generated.h offsets miss.'''
+    if obj == ffi.NULL or depth < 0:
+        return ffi.NULL
+    if getClassName(obj) == classname:
+        if classname in STRUCTTYPES:
+            return ffi.cast('struct {} *'.format(classname), obj)
+        return obj
+    if not _is_container(getClassName(obj)):
+        return ffi.NULL
+    uiec = ffi.cast('struct UIElementContainer *', obj)
+    for elem in vec2list(uiec.children):
+        found = _ui_find(elem, classname, depth - 1)
+        if found != ffi.NULL:
+            return found
+    return ffi.NULL
+
+
+def _log_world_bind():
+    key = (
+        refs.WorldClient != ffi.NULL,
+        refs.ClientWorld != ffi.NULL,
+        refs.WorldView != ffi.NULL,
+    )
+    if key == getattr(_log_world_bind, '_last', None):
+        return
+    _log_world_bind._last = key
+    logging.info(
+        'world bind WC=%s CW=%s WV=%s',
+        'WorldClient' if refs.WorldClient != ffi.NULL else 'NULL',
+        'ClientWorld' if refs.ClientWorld != ffi.NULL else 'NULL',
+        'WorldView' if refs.WorldView != ffi.NULL else 'NULL',
+    )
 
 
 def getClassName(obj):
@@ -347,22 +691,41 @@ def getClassName(obj):
     '''
     if obj == ffi.NULL:
         return 'NULL'
+    ptrsz = ffi.sizeof('void *')
+    if not _ptr_mapped(obj, ptrsz):
+        return 'UNKNOWN'
 
     # class pointer is always at [0]
     classptr = ffi.cast('void****', obj)[0]
-    # vtable (1 up) -> type -> name (1 down)
-    nameptr = classptr[-1][1]
-    cname = ffi.string(ffi.cast('char*', nameptr), 100)
-    return cname[1 if len(cname) < 11 else 2:].decode()
+    if not _in_game_image(classptr):
+        return 'UNKNOWN'
+    typeinfo_slot = ffi.cast('void *', int(ffi.cast('uintptr_t', classptr)) - ptrsz)
+    if not _ptr_mapped(typeinfo_slot, ptrsz):
+        return 'UNKNOWN'
+    typeinfo = classptr[-1]
+    if not _in_game_image(typeinfo):
+        return 'UNKNOWN'
+    if not _ptr_mapped(typeinfo, 2 * ptrsz):
+        return 'UNKNOWN'
+    nameptr = typeinfo[1]
+    if not _ptr_mapped(nameptr, 64):
+        return 'UNKNOWN'
+    raw = bytes(ffi.buffer(nameptr, 64))
+    n = raw.find(b'\x00')
+    if n < 2:
+        return 'UNKNOWN'
+    cname = raw[:n]
+    return cname[1 if len(cname) < 11 else 2:].decode('ascii', errors='replace')
 
 
 def firstChild(obj):
-    if obj == ffi.NULL:
+    if not _ptr_ok(obj):
         return ffi.NULL
     cv = ffi.cast('struct UIElementContainer *', obj).children
-    if cv.finish == cv.start or cv.endOfStorage <= cv.start:
+    kids = vec2list(cv, 'struct UIElement *')
+    if not kids:
         return ffi.NULL
-    return ffi.cast('struct UIElement **', cv.start)[0]
+    return kids[0]
 
 
 def getUITree(obj, depth=0):

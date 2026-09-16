@@ -48,7 +48,8 @@ class Plugin(PluginBase):
             props = obj.props
             if self.config.hide_shells:
                 # fail: triggers game's "unknown object" box drawing
-                ffi.cast('int *', props.vid.s)[-3] = 0
+                if props.vid != ffi.NULL:
+                    util.clear_stdstring(props.vid)
 
             if self.config.hide_names:
                 # remember and remove relevant bits; also hides factions
@@ -59,7 +60,8 @@ class Plugin(PluginBase):
                 # hide only faction names by zeroing faction name length
                 if props.playerdata != ffi.NULL:
                     fname = props.playerdata.factionname
-                    ffi.cast('int *', fname.s)[-3] = 0
+                    if fname != ffi.NULL:
+                        util.clear_stdstring(fname)
 
             if self.config.hide_healthbars:
                 # not sure if this breaks anything

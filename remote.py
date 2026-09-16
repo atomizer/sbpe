@@ -46,7 +46,9 @@ refs = dotdict(
     overrideW=0, overrideH=0,  # fake values to return from XDL_GetWindowSize
     windowW=0, windowH=0,  # current window size
     scaleX=1, scaleY=1,    # current window scale
-    lastMove=0  # timestamp of last mouse movement
+    lastMove=0,  # timestamp of last mouse movement
+    _tfname='',
+    _tex_user_cb=None,
 )
 
 refs.VERSION = VERSION
@@ -74,14 +76,23 @@ def hook_DoEvents():
 
 @ffi.def_extern()
 def hook_Clear(color):
-    util.updateState()
-    refs.manager.runCallbacks('afterUpdate')
-    ORIGS['XDL_Clear'](refs.stage[0].backgroundColor)
+    try:
+        util.updateState()
+        refs.manager.runCallbacks('afterUpdate')
+    except Exception:
+        logging.exception('hook_Clear')
+    if refs.stage[0] != ffi.NULL:
+        ORIGS['XDL_Clear'](refs.stage[0].backgroundColor)
+    else:
+        ORIGS['XDL_Clear'](color)
 
 
 @ffi.def_extern()
 def hook_Present():
-    refs.manager.runCallbacks('onPresent')
+    try:
+        refs.manager.runCallbacks('onPresent')
+    except Exception:
+        logging.exception('hook_Present')
     ORIGS['XDL_Present']()
 
 
@@ -119,35 +130,45 @@ def hook_mouseButton(x, y, button, down, userData):
 
 @ffi.def_extern()
 def hook_LoadTextureFile(name, callback, userData):
-    refs._tfname = ffi.string(name).decode()
-
-    hook = lib.subhook_new(callback, lib.hook_textureCallback, 0)
-    refs._orig_callback = ffi.cast(
-        'XDL_LoadTextureDoneCallback', lib.subhook_get_trampoline(hook))
-
-    lib.subhook_install(hook)
-    ORIGS['XDL_LoadTextureFile'](name, callback, userData)
-    lib.subhook_remove(hook)
-    lib.subhook_free(hook)
+    try:
+        refs._tfname = ffi.string(name).decode()
+        logging.info('loadtex %s', refs._tfname)
+        refs._tex_user_cb = callback
+        ORIGS['XDL_LoadTextureFile'](name, lib.hook_textureCallback, userData)
+    except Exception:
+        logging.exception('hook_LoadTextureFile')
+        ORIGS['XDL_LoadTextureFile'](name, callback, userData)
 
 
 @ffi.def_extern()
 def hook_textureCallback(texture, sptr):
-    refs._orig_callback(texture, sptr)
-
-    tname = refs._tfname.split('/')
-    pname, sid = tname[1].split('.', 1)
-    sid = sid.split('.')
-    if tname[0] != 'texture' or sid[0] != 'm0':
-        return
-    util.loadMipmaps(pname, sid[1])
+    try:
+        cb = refs._tex_user_cb
+        if cb is not None:
+            cb(texture, sptr)
+    except Exception:
+        logging.exception('orig texture callback')
+    try:
+        path = refs._tfname.replace('\\', '/').split('/')
+        fname = path[-1]
+        folder = path[-2] if len(path) >= 2 else ''
+        parts = fname.split('.')
+        if folder != 'texture' or len(parts) < 3 or parts[1] != 'm0':
+            return
+        util.loadMipmaps(parts[0], parts[2])
+    except Exception:
+        logging.exception('loadMipmaps')
 
 
 def initHooks():
+    ok = True
+
     def addhook(fname, hookfunc, ret=False):
+        nonlocal ok
         hook = lib.subhook_new(refs[fname], hookfunc, 1)
         orig = ffi.cast('p' + fname, lib.subhook_get_trampoline(hook))
-        if orig != ffi.NULL:
+        # LoadTextureFile trampoline crashes under Rosetta; always wrap.
+        if orig != ffi.NULL and fname != 'XDL_LoadTextureFile':
             ORIGS[fname] = orig
         else:
             logging.info('{}: no trampoline, using fallback'.format(fname))
@@ -164,6 +185,7 @@ def initHooks():
         lib.subhook_install(hook)
         if not lib.subhook_is_installed(hook):
             logging.error('failed to hook {}'.format(fname))
+            ok = False
 
     addhook('XDL_DoEvents', lib.hook_DoEvents)
     addhook('XDL_Clear', lib.hook_Clear)
@@ -174,13 +196,31 @@ def initHooks():
     addhook('mouseButtonCallback', lib.hook_mouseButton)
 
     if refs.config.getboolean('general', 'mipmaps', fallback=False):
-        addhook('XDL_LoadTextureFile', lib.hook_LoadTextureFile)
+        if platform.system() == 'Darwin':
+            # subhooking LoadTextureFile / its completion cb abort()s under
+            # Rosetta. m0 sheets from dataVersion.m.bpb still load.
+            logging.info('mipmaps: m0 sheets only (skipping LoadTextureFile hook)')
+        else:
+            addhook('XDL_LoadTextureFile', lib.hook_LoadTextureFile)
+    return ok
 
 
 # startup ####################################################################
 
 @ffi.def_extern()
 def kickstart():
+    global refs, util
+    try:
+        return _kickstart()
+    except Exception:
+        try:
+            logging.exception('kickstart failed')
+        except Exception:
+            sys.stderr.write('kickstart failed\n')
+        return 1
+
+
+def _kickstart():
     global refs, util
 
     SYMFILE = os.environ['SBPE_SYMFILE']
@@ -201,11 +241,21 @@ def kickstart():
     logging.info('platform: ' + refs.SYSINFO)
 
     refs.CONFIGFILE = os.path.join(refs.SCRIPTPATH, CONFIGFILE)
-    refs.config.read(refs.CONFIGFILE)
+    if not refs.config.read(refs.CONFIGFILE):
+        logging.error('could not read {}'.format(refs.CONFIGFILE))
+        return 1
+
+    slide = 0
+    if platform.system() in ('Darwin', 'Linux'):
+        slide = lib.sbpe_image_slide()
+        if not lib.sbpe_image_found():
+            logging.error('could not find game image for ASLR slide')
+            return 1
+        logging.info('image slide: 0x{:x}'.format(slide))
 
     # import native functions/objects
     for sname in offsets:
-        offset = offsets[sname]
+        offset = offsets[sname] + slide
         if sname in SYMTYPES:
             # objects, variables
             refs[sname] = ffi.cast(SYMTYPES[sname], offset)
@@ -231,8 +281,12 @@ def kickstart():
     man = importlib.import_module('manager')
     refs.manager = man.Manager(path=plugpath, refs=refs)
 
-    # init hooks
-    initHooks()
+    if not initHooks():
+        logging.error('required hooks failed')
+        return 1
+
+    for key in ('SBPE_SYMFILE', 'PYTHONPATH', 'PYTHONHOME'):
+        os.environ.pop(key, None)
 
     logging.info('startup ok')
     return 0
